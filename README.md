@@ -1,0 +1,175 @@
+# gokit
+
+The shared plumbing of ViaVeritas's Go services (bridge-gateway, bridge-ingest, experiments-edge, links-edge,
+webhook-dispatcher) and of opendns. It holds no secrets and no business rules: settings, connections to the shared
+datastores, internal HTTP, ticket checks, logs, probes and shutdown.
+
+```sh
+go get github.com/ViaVeritasApp/gokit@v0.1.0
+```
+
+## Packages
+
+| Package | What it does |
+|---|---|
+| `app` | Runs a service: common settings, logger, `/healthz` and `/readyz`, the public server (8080) and the internal one (8081), background workers, graceful shutdown |
+| `config` | Reads settings from the environment and reports every problem at once |
+| `logx` | `log/slog` handler: JSON lines on stdout, and the same entries posted to the log intake (`LOKI_URL`) |
+| `pg` | The pgx pool on the environment's PostgreSQL, as the service's own role |
+| `ch` | ClickHouse over HTTP: `Insert` that waits for the write, `Writer` that batches, `Query` with bound parameters |
+| `redisx` | The go-redis client as the service's own ACL user, and `OnceGuard` (claim an id once) |
+| `internalhttp` | Internal HTTP between services: the callee's middleware checking pair tokens, the caller's client |
+| `ticket` | Checks the Ed25519 tickets the API signs for relayed sessions |
+| `health` | Readiness checks behind `/readyz` |
+
+opendns only needs `logx`, which uses the standard library alone.
+
+## A service's main
+
+```go
+func main() {
+	a := app.New("links-edge")
+	ctx := context.Background()
+
+	db, err := pg.Open(ctx, pg.OptionsFromEnv(a.Config, a.Name))
+	if err != nil {
+		a.Log.Error("postgres", "err", err)
+		os.Exit(1)
+	}
+	a.Health.Add("postgres", pg.Check(db))
+	a.OnStop("postgres", func(context.Context) error { db.Close(); return nil })
+
+	rdb := redisx.Open(redisx.OptionsFromEnv(a.Config))
+	a.Health.Add("redis", redisx.Check(rdb))
+	a.OnStop("redis", func(context.Context) error { return rdb.Close() })
+
+	chc, err := ch.New(ch.OptionsFromEnv(a.Config))
+	if err != nil {
+		a.Log.Error("clickhouse", "err", err)
+		os.Exit(1)
+	}
+	visits := ch.NewWriter(chc, ch.WriterOptions{Log: a.Log.Logger})
+	a.Health.Add("clickhouse", chc.Ping)
+	a.OnStop("visits", visits.Close) // added last, so it runs first: the rows go out before anything closes
+
+	apiClient := internalhttp.ClientFromEnv(a.Config, "api", internalhttp.ClientOptions{})
+
+	a.Public(publicRoutes(db, rdb, visits, apiClient))
+	a.Main() // reports every settings problem, runs until SIGTERM, exits 1 on failure
+}
+```
+
+A service that is called by others adds `a.Internal(internalhttp.CallersFromEnv(a.Config, "api"), internalRoutes)`.
+
+Set the version at build time: `go build -ldflags "-X github.com/ViaVeritasApp/gokit/app.Version=$TAG"`.
+
+## Settings
+
+Every setting comes from Vault (`<service>/<env>`), synced into the pod's environment. The chart sets only `K8S_POD`,
+from the pod's own name.
+
+| Variable | Read by | Default |
+|---|---|---|
+| `ENVIRONMENT` | `app` | required: `development`, `staging` or `production` |
+| `LOG_LEVEL` | `app` | `info` (`debug`, `info`, `warn`, `error`) |
+| `LOKI_URL` | `app` | none, so nothing is posted (`http://logger.monitoring.svc.cluster.local:8080`) |
+| `K8S_POD` | `app` | the hostname |
+| `PORT`, `INTERNAL_PORT` | `app` | `8080`, `8081` |
+| `SHUTDOWN_DRAIN`, `SHUTDOWN_TIMEOUT` | `app` | `5s`, `20s` |
+| `POSTGRES_HOST`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | `pg` | required |
+| `POSTGRES_PORT`, `POSTGRES_POOL_MAX`, `POSTGRES_STATEMENT_TIMEOUT` | `pg` | `5432`, `5`, `15s` |
+| `CLICKHOUSE_URL`, `CLICKHOUSE_DATABASE`, `CLICKHOUSE_USERNAME`, `CLICKHOUSE_PASSWORD` | `ch` | required |
+| `REDIS_HOST`, `REDIS_USERNAME`, `REDIS_PASSWORD` | `redisx` | required |
+| `REDIS_PORT`, `REDIS_DB`, `REDIS_POOL_SIZE` | `redisx` | `6379`, `0`, `10` |
+| `<CALLEE>_TOKEN` | `internalhttp` client | required for each callee |
+| `<CALLEE>_INTERNAL_URL` | `internalhttp` client | `http://<callee>:8081` |
+| `CALLER_TOKEN_<CALLER>` | `internalhttp` callee | none, so that caller is refused |
+| `TICKET_PUBLIC_KEYS` | the gateway, through `ticket.ParseKeys` | required there |
+
+A name in a variable is the service's name in capitals with `-` turned into `_`: `bridge-gateway` becomes `BRIDGE_GATEWAY`.
+
+## Contracts with the API
+
+These are the formats the Node API must match. Change one on both sides in the same release.
+
+### Internal calls
+
+`Authorization: Bearer <token>`, one random token per caller and callee pair and environment. The caller holds it as
+`<CALLEE>_TOKEN`, the callee as `CALLER_TOKEN_<CALLER>`. The callee compares SHA-256 digests in constant time against
+every token it holds, answers 401 to anything else, and refuses everything when it holds none. Clients follow no
+redirect, so the token never leaves for another address.
+
+### Tickets
+
+A compact JWT, each part base64url without padding:
+
+- header: `{"alg":"EdDSA","typ":"JWT","kid":"<kid>"}`. Any other `alg` is refused before the signature is read,
+  and so is a `crit` header;
+- claims: `iss` `"api"`, `aud` `"bridge-gateway"`, `sub` (the user id), `org`, `bridge`, `session`, `kind`, `params`
+  (an object, optional), `iat`, `exp` (at most 60 s after `iat`), `jti`. All but `params` are required;
+- signature: Ed25519 over `<header>.<claims>`, as Node's `crypto.sign(null, data, key)` makes it.
+
+A header or claims object with a key given twice, in any case (`"org"` and `"ORG"`), is refused: Go and Node would
+read different values from it. The signer builds the claims object field by field and never copies keys from a
+request into it.
+
+`TICKET_PUBLIC_KEYS` is `<kid> <base64 key>` pairs separated by commas, the key as
+`openssl pkey -pubout -outform DER | base64` writes it. During a rotation both keys are listed for a day. The gateway
+claims each `jti` once with `redisx.OnceGuard` under `bridges:ticket:`, kept until the ticket expires; a `Verifier`
+without a guard refuses every ticket.
+`ticket/ticket_test.go` holds a ticket Node signed, which keeps the two sides in step.
+
+### Logs
+
+Each record is one JSON line on stdout (Alloy ships it to Loki with the pod's labels). From `info` up it is also
+posted to `LOKI_URL`, one entry per POST, as the intake expects:
+
+```json
+{"service": "links-edge", "severity": "info|warning|error", "environment": "production",
+ "metadata": {"message": "…", "time": "…", "pod": "…", "version": "…", "<attribute>": "…"}}
+```
+
+Posting never blocks: entries wait in a queue of 2048 and are dropped and counted when it is full. A key that names a
+secret or a connection address (`password`, `secret`, `token`, `ticket`, `authorization`, `cookie`, `credential`,
+`sdp`, `candidate`, and the like) is logged as `[redacted]`, in both outputs and inside groups, and so is everything
+in a group with such a name. The check reads names only: never log a struct or map that holds a credential.
+
+### ClickHouse
+
+Inserts are `INSERT INTO <db>.<table> FORMAT JSONEachRow`, gzip-compressed, with `date_time_input_format=best_effort`
+so times may be RFC 3339 strings. Each service's user has `async_insert = 1`, `wait_for_async_insert = 1` and
+`max_execution_time = 30` on the server. `Writer` sends a table's rows when 1000 are waiting or every second, retries
+a failed batch three times (not one ClickHouse refused with a 4xx, such as a missing grant), and holds at most 50 000
+rows: past that `Add` answers `ErrFull`, which the caller counts.
+
+### Redis
+
+RESP2 with `AUTH <user> <password>` and `SELECT`, no `HELLO`, no client name and no `CLIENT SETINFO`, so a user
+limited to its prefix needs only `+@connection` beyond its own commands.
+
+## Shutdown
+
+On SIGTERM: `/readyz` answers 503, `Stopping()` closes (WebSocket handlers watch it to close their peers), the app
+waits `SHUTDOWN_DRAIN` while Kubernetes takes the pod out of its Services, the servers finish the requests in flight
+and the workers' context is cancelled within `SHUTDOWN_TIMEOUT`, the `OnStop` steps run newest first, and the logger
+posts what it holds. A worker or server that fails stops the app the same way, without the drain, and `Main` exits 1.
+
+## Tests
+
+```sh
+go test -race ./...
+```
+
+Postgres, Redis and ClickHouse are stood in for (an unreachable address, miniredis, an `httptest` server that reads
+what ClickHouse's HTTP interface would), so the tests need nothing running. CI runs them with `gofmt` and `go vet` on
+every push to `main`, every tag and every pull request.
+
+## Releasing
+
+`main` only. Tag the next version on `main` and push the tag; the services pin it in their `go.mod`:
+
+```sh
+git tag v0.1.1 && git push origin v0.1.1
+```
+
+A change to a contract above is a minor version (`v0.2.0`), released together with the API change it matches.
