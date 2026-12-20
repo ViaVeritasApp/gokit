@@ -5,7 +5,7 @@ webhook-dispatcher) and of opendns. It holds no secrets and no business rules: s
 datastores, internal HTTP, ticket checks, logs, probes and shutdown.
 
 ```sh
-go get github.com/ViaVeritasApp/gokit@v0.1.0
+go get github.com/ViaVeritasApp/gokit@v0.2.0
 ```
 
 ## Packages
@@ -105,8 +105,12 @@ A compact JWT, each part base64url without padding:
 
 - header: `{"alg":"EdDSA","typ":"JWT","kid":"<kid>"}`. Any other `alg` is refused before the signature is read,
   and so is a `crit` header;
-- claims: `iss` `"api"`, `aud` `"bridge-gateway"`, `sub` (the user id), `org`, `bridge`, `session`, `kind`, `params`
-  (an object, optional), `iat`, `exp` (at most 60 s after `iat`), `jti`. All but `params` are required;
+- claims, in this order: `iss` `"api"`, `aud` `"bridge-gateway"`, `sub` (the user id), `org`, `bridge`, `session`,
+  `kind`, `params` (the stream's params, an object, left out when empty), `name` and `email` (the member's, each left
+  out when the member has none), `p2p` and `record` (booleans, as the stream opens), `op` (`"open"` for the session's
+  first connection, `"join"` for each one after it), `iat`, `exp` (at most 60 s after `iat`), `jti`. `params`, `name`,
+  `email`, `p2p` and `record` may be left out; the rest are required, and an `op` other than those two is refused. A
+  ticket of v0.1.0, which had no `op`, is refused by v0.2.0;
 - signature: Ed25519 over `<header>.<claims>`, as Node's `crypto.sign(null, data, key)` makes it.
 
 A header or claims object with a key given twice, in any case (`"org"` and `"ORG"`), is refused: Go and Node would

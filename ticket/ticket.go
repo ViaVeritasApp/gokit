@@ -4,15 +4,16 @@
 //
 //	header  {"alg":"EdDSA","typ":"JWT","kid":"<kid>"}
 //	claims  {"iss":"api","aud":"bridge-gateway","sub":"<user id>","org":"<organization id>","bridge":"<bridge id>",
-//	         "session":"<session id>","kind":"terminal|run|logs|…","params":{…},"iat":…,"exp":…,"jti":"<random id>"}
+//	         "session":"<session id>","kind":"terminal|exec|logs","params":{…},"name":"…","email":"…","p2p":true,
+//	         "record":true,"op":"open|join","iat":…,"exp":…,"jti":"<random id>"}
 //
 // The three parts are base64url without padding. The API holds the private key (Vault `api/<env>`, TICKET_KID and
 // TICKET_SIGNING_KEY); the gateway holds the public keys (TICKET_PUBLIC_KEYS, `<kid> <base64 key>` pairs separated by
 // commas, two of them during a rotation).
 //
 // Verify accepts EdDSA only and rejects every other alg, `none` included, before looking at the signature. It checks
-// iss, aud, exp, iat and nbf, refuses a ticket meant to live longer than MaxLifetime, requires every binding claim,
-// and claims the jti once through a ReplayGuard so a ticket can't be used twice. Its errors never quote the ticket.
+// iss, aud, exp, iat and nbf, refuses a ticket meant to live longer than MaxLifetime, requires every binding claim
+// (op among them, OpOpen or OpJoin), and claims the jti once through a ReplayGuard so a ticket can't be used twice. Its errors never quote the ticket.
 package ticket
 
 import (
@@ -60,11 +61,25 @@ type Claims struct {
 	Session      string          `json:"session"`
 	Kind         string          `json:"kind"`
 	Params       json.RawMessage `json:"params,omitempty"`
-	IssuedAt     int64           `json:"iat"`
-	NotBefore    int64           `json:"nbf,omitempty"`
-	ExpiresAt    int64           `json:"exp"`
-	ID           string          `json:"jti"`
+	// Name and Email are the member's, as the bridge shows who opened the session; either may be left out.
+	Name  string `json:"name,omitempty"`
+	Email string `json:"email,omitempty"`
+	// P2P: the browser may offer a data channel for the session. Record: the bridge records what it shows.
+	P2P    bool `json:"p2p,omitempty"`
+	Record bool `json:"record,omitempty"`
+	// Op is OpOpen for the session's first connection and OpJoin for every one after it.
+	Op        string `json:"op"`
+	IssuedAt  int64  `json:"iat"`
+	NotBefore int64  `json:"nbf,omitempty"`
+	ExpiresAt int64  `json:"exp"`
+	ID        string `json:"jti"`
 }
+
+// The two ops a ticket may carry.
+const (
+	OpOpen = "open"
+	OpJoin = "join"
+)
 
 // Audience is a JWT aud: one string, or a list.
 type Audience []string
@@ -267,7 +282,7 @@ func (v *Verifier) check(c *Claims) error {
 		return ErrAudience
 	}
 	if c.Subject == "" || c.Organization == "" || c.Bridge == "" || c.Session == "" || c.Kind == "" || c.ID == "" ||
-		c.IssuedAt == 0 || c.ExpiresAt == 0 {
+		c.IssuedAt == 0 || c.ExpiresAt == 0 || (c.Op != OpOpen && c.Op != OpJoin) {
 		return ErrClaims
 	}
 	exp := time.Unix(c.ExpiresAt, 0)

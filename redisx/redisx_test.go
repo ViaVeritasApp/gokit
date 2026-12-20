@@ -92,7 +92,7 @@ func TestOnceGuardWithTicketVerifier(t *testing.T) {
 	now := time.Now()
 	tok, err := ticket.Sign(priv, "k", ticket.Claims{
 		Issuer: "api", Audience: ticket.Audience{"bridge-gateway"}, Subject: "u", Organization: "o", Bridge: "b",
-		Session: "s", Kind: "logs", IssuedAt: now.Unix(), ExpiresAt: now.Add(time.Minute).Unix(), ID: "j-9",
+		Session: "s", Kind: "logs", Op: ticket.OpOpen, IssuedAt: now.Unix(), ExpiresAt: now.Add(time.Minute).Unix(), ID: "j-9",
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -46,7 +46,8 @@ func keyPair(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
 func claims() Claims {
 	return Claims{
 		Issuer: "api", Audience: Audience{"bridge-gateway"}, Subject: "u-1", Organization: "o-1", Bridge: "b-1",
-		Session: "s-1", Kind: "terminal", Params: json.RawMessage(`{"cols":80}`),
+		Session: "s-1", Kind: "terminal", Params: json.RawMessage(`{"cols":80}`), Name: "Ada Member", Email: "ada@example.org",
+		P2P: true, Record: true, Op: OpOpen,
 		IssuedAt: now.Unix(), ExpiresAt: now.Add(60 * time.Second).Unix(), ID: "j-1",
 	}
 }
@@ -69,7 +70,8 @@ func TestVerifyAcceptsAGoodTicketOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Verify = %v", err)
 	}
-	if c.Subject != "u-1" || c.Bridge != "b-1" || c.Session != "s-1" || c.Kind != "terminal" || string(c.Params) != `{"cols":80}` {
+	if c.Subject != "u-1" || c.Bridge != "b-1" || c.Session != "s-1" || c.Kind != "terminal" || string(c.Params) != `{"cols":80}` ||
+		c.Name != "Ada Member" || c.Email != "ada@example.org" || !c.P2P || !c.Record || c.Op != OpOpen {
 		t.Errorf("claims = %+v", c)
 	}
 	if _, err := v.Verify(context.Background(), tok); !errors.Is(err, ErrReplayed) {
@@ -135,6 +137,9 @@ func TestVerifyRefuses(t *testing.T) {
 		{"no bridge", sign(func(c *Claims) { c.Bridge = "" }), ErrClaims},
 		{"no jti", sign(func(c *Claims) { c.ID = "" }), ErrClaims},
 		{"no user", sign(func(c *Claims) { c.Subject = "" }), ErrClaims},
+		{"no op", sign(func(c *Claims) { c.Op = "" }), ErrClaims},
+		{"another op", sign(func(c *Claims) { c.Op = "close" }), ErrClaims},
+		{"op in capitals", sign(func(c *Claims) { c.Op = "OPEN" }), ErrClaims},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -224,25 +229,46 @@ func TestParseKeysRefuses(t *testing.T) {
 	}
 }
 
-// A ticket Node's crypto signed (`sign(null, data, key)`) with a key from `openssl genpkey -algorithm ed25519`, its
-// public half as `openssl pkey -pubout -outform DER | base64` writes it: the API's signer and step 21b's key format.
-// The private key was thrown away.
+// A ticket Node's crypto signed (`sign(null, data, key)`) with a key from `generateKeyPairSync('ed25519')`, its public
+// half as `openssl pkey -pubout -outform DER | base64` writes it: the API's signer and step 21b's key format. Its claims
+// are in the order the API writes them: iss, aud, sub, org, bridge, session, kind, params, name, email, p2p, record, op,
+// iat, exp, jti. The private key was thrown away.
 const (
-	nodeKeys   = "test-20261218 MCowBQYDK2VwAyEAQBhBQJpI1oH5qZHx+Z73eufFLYKDXUUhfJ3/Sx6i63c="
-	nodeTicket = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6InRlc3QtMjAyNjEyMTgifQ.eyJpc3MiOiJhcGkiLCJhdWQiOiJicmlkZ2UtZ2F0ZXdheSIsInN1YiI6InUtMSIsIm9yZyI6Im8tMSIsImJyaWRnZSI6ImItMSIsInNlc3Npb24iOiJzLTEiLCJraW5kIjoidGVybWluYWwiLCJwYXJhbXMiOnsiY29scyI6ODB9LCJpYXQiOjE4MDAwMDAwMDAsImV4cCI6MTgwMDAwMDA2MCwianRpIjoiai1ub2RlLTEifQ.6EbpVPaTYv1ys_HEalZYvu-8b8UYoJ_I5sD--vZKITgcAifLVvxXVXNvhBIwOOe_oLAHBl5rDmKJM8kN-E_jBw"
+	nodeKeys   = "test-20261220 MCowBQYDK2VwAyEA8n0ZAfZu166lfIJyZRS9G4Fu0R3OSn0+6WS2vHM0Nyo="
+	nodeTicket = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6InRlc3QtMjAyNjEyMjAifQ.eyJpc3MiOiJhcGkiLCJhdWQiOiJicmlkZ2UtZ2F0ZXdheSIsInN1YiI6InUtMSIsIm9yZyI6Im8tMSIsImJyaWRnZSI6ImItMSIsInNlc3Npb24iOiJzLTEiLCJraW5kIjoidGVybWluYWwiLCJwYXJhbXMiOnsiY29scyI6ODB9LCJuYW1lIjoiQWRhIE1lbWJlciIsImVtYWlsIjoiYWRhQGV4YW1wbGUub3JnIiwicDJwIjp0cnVlLCJyZWNvcmQiOnRydWUsIm9wIjoib3BlbiIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwMDYwLCJqdGkiOiJqLW5vZGUtMiJ9.XYjGbuEWr3mS9IHb5oe7UmUe5AxezcpvSORakj-zEqMh4c5CO8R_4Dq71UERgEOGxKH1M0J0L2ICy59aEnp1BQ"
+
+	// v0.1.0's ticket, signed the same way before tickets had an op: v0.2.0 refuses it.
+	nodeKeysV1   = "test-20261218 MCowBQYDK2VwAyEAQBhBQJpI1oH5qZHx+Z73eufFLYKDXUUhfJ3/Sx6i63c="
+	nodeTicketV1 = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6InRlc3QtMjAyNjEyMTgifQ.eyJpc3MiOiJhcGkiLCJhdWQiOiJicmlkZ2UtZ2F0ZXdheSIsInN1YiI6InUtMSIsIm9yZyI6Im8tMSIsImJyaWRnZSI6ImItMSIsInNlc3Npb24iOiJzLTEiLCJraW5kIjoidGVybWluYWwiLCJwYXJhbXMiOnsiY29scyI6ODB9LCJpYXQiOjE4MDAwMDAwMDAsImV4cCI6MTgwMDAwMDA2MCwianRpIjoiai1ub2RlLTEifQ.6EbpVPaTYv1ys_HEalZYvu-8b8UYoJ_I5sD--vZKITgcAifLVvxXVXNvhBIwOOe_oLAHBl5rDmKJM8kN-E_jBw"
 )
 
-func TestVerifiesWhatNodeSigns(t *testing.T) {
-	keys, err := ParseKeys(nodeKeys)
+func nodeVerifier(t *testing.T, keys string) *Verifier {
+	t.Helper()
+	parsed, err := ParseKeys(keys)
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := &Verifier{Keys: keys, Issuer: "api", Audience: "bridge-gateway", AllowReplay: true, Now: func() time.Time { return now.Add(30 * time.Second) }}
-	c, err := v.Verify(context.Background(), nodeTicket)
+	return &Verifier{Keys: parsed, Issuer: "api", Audience: "bridge-gateway", AllowReplay: true, Now: func() time.Time { return now.Add(30 * time.Second) }}
+}
+
+func TestVerifiesWhatNodeSigns(t *testing.T) {
+	c, err := nodeVerifier(t, nodeKeys).Verify(context.Background(), nodeTicket)
 	if err != nil {
 		t.Fatalf("Verify = %v", err)
 	}
-	if c.ID != "j-node-1" || c.Kind != "terminal" || string(c.Params) != `{"cols":80}` {
-		t.Errorf("claims = %+v", c)
+	want := Claims{
+		Issuer: "api", Audience: Audience{"bridge-gateway"}, Subject: "u-1", Organization: "o-1", Bridge: "b-1", Session: "s-1",
+		Kind: "terminal", Params: json.RawMessage(`{"cols":80}`), Name: "Ada Member", Email: "ada@example.org", P2P: true,
+		Record: true, Op: OpOpen, IssuedAt: 1_800_000_000, ExpiresAt: 1_800_000_060, ID: "j-node-2",
+	}
+	got, _ := json.Marshal(c)
+	if expected, _ := json.Marshal(want); string(got) != string(expected) {
+		t.Errorf("claims = %s, want %s", got, expected)
+	}
+}
+
+func TestRefusesATicketWithoutOp(t *testing.T) {
+	if _, err := nodeVerifier(t, nodeKeysV1).Verify(context.Background(), nodeTicketV1); !errors.Is(err, ErrClaims) {
+		t.Errorf("a v0.1.0 ticket = %v, want ErrClaims", err)
 	}
 }
