@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -238,5 +239,155 @@ func TestParseLevel(t *testing.T) {
 	}
 	if _, err := ParseLevel("loud"); err == nil {
 		t.Error("ParseLevel(loud) accepted")
+	}
+}
+
+// flaky answers each post with the next status in its list, then 204.
+type flaky struct {
+	mu       sync.Mutex
+	statuses []int
+	posts    int
+	accepted int
+}
+
+func (f *flaky) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	_, _ = io.Copy(io.Discard, r.Body)
+	f.mu.Lock()
+	f.posts++
+	status := http.StatusNoContent
+	if len(f.statuses) > 0 {
+		status, f.statuses = f.statuses[0], f.statuses[1:]
+	}
+	if status/100 == 2 {
+		f.accepted++
+	}
+	f.mu.Unlock()
+	w.WriteHeader(status)
+}
+
+func (f *flaky) counts() (posts, accepted int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.posts, f.accepted
+}
+
+func retryLogger(url string, waits []time.Duration, stderr io.Writer) *Logger {
+	return New(Options{
+		Service: "webhook-dispatcher", Environment: "development", Stdout: io.Discard, Stderr: stderr,
+		IntakeURL: url, Workers: 1, retryWaits: waits,
+	})
+}
+
+func TestRefusedConnectionIsTriedAgain(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close() // nothing listens: the first post is refused, as a pod's first line is
+
+	var stderr bytes.Buffer
+	l := retryLogger("http://"+addr, []time.Duration{300 * time.Millisecond, 300 * time.Millisecond}, &stderr)
+	start := time.Now()
+	l.Info("started")
+	if time.Since(start) > 50*time.Millisecond {
+		t.Fatal("logging waited for the intake")
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	ln, err = net.Listen("tcp", addr)
+	if err != nil {
+		t.Skipf("the port was taken meanwhile: %v", err)
+	}
+	f := &flaky{}
+	srv := httptest.NewUnstartedServer(f)
+	_ = srv.Listener.Close()
+	srv.Listener = ln
+	srv.Start()
+	defer srv.Close()
+
+	if err := l.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, accepted := f.counts(); accepted != 1 {
+		t.Errorf("accepted %d entries, want the one refused at first", accepted)
+	}
+	if l.Dropped() != 0 || stderr.Len() != 0 {
+		t.Errorf("Dropped = %d, stderr %q", l.Dropped(), stderr.String())
+	}
+}
+
+func TestServerErrorIsTriedAgain(t *testing.T) {
+	f := &flaky{statuses: []int{http.StatusServiceUnavailable, http.StatusBadGateway}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	l := retryLogger(srv.URL, []time.Duration{time.Millisecond, time.Millisecond}, io.Discard)
+	l.Info("one")
+	_ = l.Close(context.Background())
+	if posts, accepted := f.counts(); posts != 3 || accepted != 1 || l.Dropped() != 0 {
+		t.Errorf("posts %d, accepted %d, dropped %d", posts, accepted, l.Dropped())
+	}
+}
+
+func TestClientErrorIsNotTriedAgain(t *testing.T) {
+	f := &flaky{statuses: []int{http.StatusBadRequest}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	l := retryLogger(srv.URL, []time.Duration{time.Millisecond, time.Millisecond}, io.Discard)
+	l.Info("one")
+	_ = l.Close(context.Background())
+	if posts, _ := f.counts(); posts != 1 || l.Dropped() != 1 {
+		t.Errorf("posts %d, dropped %d", posts, l.Dropped())
+	}
+}
+
+func TestDroppedOnlyAfterTheLastTry(t *testing.T) {
+	f := &flaky{statuses: []int{500, 500, 500, 500}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	var stderr bytes.Buffer
+	l := retryLogger(srv.URL, []time.Duration{150 * time.Millisecond, 150 * time.Millisecond}, &stderr)
+	l.Info("one")
+	time.Sleep(100 * time.Millisecond)
+	if l.Dropped() != 0 {
+		t.Error("counted as dropped before the last try")
+	}
+	_ = l.Close(context.Background())
+	if posts, _ := f.counts(); posts != 3 || l.Dropped() != 1 {
+		t.Errorf("posts %d, dropped %d", posts, l.Dropped())
+	}
+	if c := strings.Count(stderr.String(), "log intake refused"); c != 1 {
+		t.Errorf("complained %d times", c)
+	}
+}
+
+func TestCloseCutsTheWaitBetweenTries(t *testing.T) {
+	f := &flaky{statuses: []int{503, 503, 503}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	var stderr bytes.Buffer
+	l := retryLogger(srv.URL, []time.Duration{time.Minute, time.Minute}, &stderr)
+	l.Info("one")
+	l.Info("two")
+	time.Sleep(50 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := l.Close(ctx)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Close = %v", err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("Close took %s past its context", took)
+	}
+	deadline := time.Now().Add(time.Second)
+	for l.Dropped() != 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if l.Dropped() != 2 {
+		t.Errorf("Dropped = %d, want both", l.Dropped())
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("complained about the shutdown: %q", stderr.String())
 	}
 }

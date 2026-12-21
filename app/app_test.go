@@ -170,3 +170,81 @@ func TestBusyPortFails(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestDrainEndsHijackedConnectionsBeforeOnStop(t *testing.T) {
+	a := testApp(t, nil)
+	var mu sync.Mutex
+	var order []string
+	note := func(s string) { mu.Lock(); order = append(order, s); mu.Unlock() }
+
+	held := make(chan net.Conn, 1)
+	a.Public(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		held <- conn
+	}))
+	a.OnDrain("sockets", func(ctx context.Context) error {
+		note("drain starts")
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("the drain's context has no deadline")
+		}
+		conn := <-held
+		time.Sleep(300 * time.Millisecond) // past SHUTDOWN_DRAIN: the servers stop meanwhile
+		_ = conn.Close()
+		note("connections closed")
+		return nil
+	})
+	a.Go("ticker", func(ctx context.Context) error { <-ctx.Done(); note("worker"); return ctx.Err() })
+	a.OnStop("redis", func(context.Context) error { note("redis"); return nil })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+	<-a.Started()
+	conn, err := net.Dial("tcp", a.Addr("public").String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "GET /ws HTTP/1.1\r\nHost: x\r\n\r\n")
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run = %v", err)
+	}
+	if got := strings.Join(order, ","); got != "drain starts,worker,connections closed,redis" {
+		t.Errorf("order = %s", got)
+	}
+}
+
+func TestDrainPastTheDeadlineDoesNotHoldTheStop(t *testing.T) {
+	a := testApp(t, map[string]string{"SHUTDOWN_TIMEOUT": "200ms"})
+	a.Public(http.NotFoundHandler())
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	a.OnDrain("stuck", func(ctx context.Context) error { <-release; return nil })
+	stopped := make(chan struct{})
+	a.OnStop("redis", func(context.Context) error { close(stopped); return nil })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+	<-a.Started()
+	start := time.Now()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run waited for a drain past the deadline")
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("stopping took %s", took)
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Error("OnStop didn't run")
+	}
+}

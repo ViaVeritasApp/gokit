@@ -8,7 +8,9 @@
 //     under `service=<name>`.
 //
 // The intake takes one entry per POST and knows three severities, so debug records stay on stdout. Posting never
-// blocks the caller: entries wait in a bounded queue, and when it is full they are dropped and counted.
+// blocks the caller: entries wait in a bounded queue, and when it is full they are dropped and counted. A post that
+// can't connect, times out or gets a 5xx is tried again, three tries over five seconds, before it counts as dropped;
+// a 4xx is not tried again.
 //
 // Keys that name a secret (password, token, ticket, cookie…) or a connection address (sdp, candidate) are written as
 // "[redacted]" in both outputs, whatever their value, and so is everything in a group with such a name. The check
@@ -47,8 +49,11 @@ type Options struct {
 	QueueSize int
 	// Workers is how many posts run at once. Default 2.
 	Workers int
-	// Timeout bounds one post. Default 5s.
+	// Timeout bounds one try of a post. Default 5s.
 	Timeout time.Duration
+
+	// retryWaits replaces the pauses between tries, for tests.
+	retryWaits []time.Duration
 }
 
 // Logger is a *slog.Logger with the intake behind it.
@@ -82,7 +87,8 @@ func New(o Options) *Logger {
 	return &Logger{Logger: slog.New(h), intake: in}
 }
 
-// Close posts what is queued, waiting until ctx ends. Records logged after Close reach stdout only.
+// Close posts what is queued, waiting until ctx ends; then it stops the posts in flight and the waits between tries,
+// and counts what is left as dropped. Records logged after Close reach stdout only.
 func (l *Logger) Close(ctx context.Context) error {
 	if l.intake == nil {
 		return nil
@@ -90,7 +96,8 @@ func (l *Logger) Close(ctx context.Context) error {
 	return l.intake.close(ctx)
 }
 
-// Dropped is how many entries never reached the intake: the queue was full, the post failed, or Close came first.
+// Dropped is how many entries never reached the intake: the queue was full, every try failed (or a 4xx refused it),
+// or Close's context ended first.
 func (l *Logger) Dropped() uint64 {
 	if l.intake == nil {
 		return 0

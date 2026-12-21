@@ -11,10 +11,11 @@
 //	a.Internal(internalhttp.CallersFromEnv(a.Config, "api"), internalHandler)
 //	a.Main() // checks the settings, runs until SIGTERM, exits non-zero on failure
 //
-// On SIGTERM or SIGINT: /readyz turns 503, the app waits SHUTDOWN_DRAIN (5 s) so Kubernetes takes the pod out of
-// its Services, then stops the servers (finishing requests in flight) and the workers within SHUTDOWN_TIMEOUT
-// (20 s), runs the OnStop functions newest first (a ClickHouse writer flushes before the pools close), and posts the
-// last log entries. The total fits Kubernetes' default 30 s grace period.
+// On SIGTERM or SIGINT: /readyz turns 503, the OnDrain functions start, the app waits SHUTDOWN_DRAIN (5 s) so
+// Kubernetes takes the pod out of its Services, then stops the servers (finishing requests in flight) and the
+// workers, waits for the OnDrain functions, all within SHUTDOWN_TIMEOUT (20 s), runs the OnStop functions newest
+// first (a ClickHouse writer flushes before the pools close), and posts the last log entries. The total fits
+// Kubernetes' default 30 s grace period.
 package app
 
 import (
@@ -61,6 +62,7 @@ type App struct {
 	mu        sync.Mutex
 	servers   []*server
 	workers   []worker
+	drainers  []closer
 	closers   []closer
 	stopping  chan struct{}
 	started   chan struct{}
@@ -175,6 +177,16 @@ func (a *App) Go(name string, fn func(ctx context.Context) error) {
 	a.workers = append(a.workers, worker{name, fn})
 }
 
+// OnDrain runs fn when shutdown starts, beside the drain wait, for the connections a server's Shutdown doesn't wait
+// for: the hijacked ones, such as WebSockets. fn tells its peers to go and returns once they have, or when ctx ends at
+// the shutdown deadline. The app waits for every OnDrain function after the servers and workers stop and before the
+// first OnStop step, so the datastores are still open while the connections end.
+func (a *App) OnDrain(name string, fn func(ctx context.Context) error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.drainers = append(a.drainers, closer{name, fn})
+}
+
 // OnStop runs fn during shutdown, after the servers and workers have stopped, newest first.
 func (a *App) OnStop(name string, fn func(ctx context.Context) error) {
 	a.mu.Lock()
@@ -273,12 +285,29 @@ func (a *App) Run(ctx context.Context) error {
 
 	a.Health.SetDraining()
 	close(a.stopping)
+	wait := time.Duration(0)
 	if failure == nil && a.drain > 0 {
-		time.Sleep(a.drain)
+		wait = a.drain
 	}
-
-	shutCtx, cancel := context.WithTimeout(context.Background(), a.timeout)
+	shutCtx, cancel := context.WithTimeout(context.Background(), wait+a.timeout)
 	defer cancel()
+
+	a.mu.Lock()
+	drainers := append([]closer{}, a.drainers...)
+	a.mu.Unlock()
+	var draining sync.WaitGroup
+	for _, d := range drainers {
+		draining.Add(1)
+		go func() {
+			defer draining.Done()
+			if err := d.fn(shutCtx); err != nil {
+				a.Log.Warn("drain step failed", "step", d.name, "err", err)
+			}
+		}()
+	}
+	if wait > 0 {
+		time.Sleep(wait)
+	}
 	var shut sync.WaitGroup
 	for _, s := range servers {
 		shut.Add(1)
@@ -295,6 +324,9 @@ func (a *App) Run(ctx context.Context) error {
 	serving.Wait()
 	if !waitTimeout(&working, shutCtx) {
 		a.Log.Warn("workers still running at the shutdown deadline")
+	}
+	if !waitTimeout(&draining, shutCtx) {
+		a.Log.Warn("connections still open at the shutdown deadline")
 	}
 
 	a.mu.Lock()

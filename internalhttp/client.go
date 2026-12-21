@@ -118,9 +118,13 @@ func (c *Client) NewRequest(ctx context.Context, method, path string, body io.Re
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	c.Authorize(req.Header)
 	return req, nil
 }
+
+// Authorize sets the pair token on h, replacing any Authorization there, for a request the client doesn't build
+// itself.
+func (c *Client) Authorize(h http.Header) { h.Set("Authorization", "Bearer "+c.token) }
 
 // Do sends a request built by NewRequest. The caller closes the body.
 func (c *Client) Do(req *http.Request) (*http.Response, error) {

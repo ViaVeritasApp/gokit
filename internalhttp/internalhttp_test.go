@@ -6,8 +6,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ViaVeritasApp/gokit/config"
 )
@@ -160,5 +163,78 @@ func TestClientStatusErrorAndLimits(t *testing.T) {
 	pod, err := c.At("http://10.12.2.7:8081")
 	if err != nil || pod.base.Host != "10.12.2.7:8081" || c.base.Host == "10.12.2.7:8081" {
 		t.Errorf("At = %v, %v", pod, err)
+	}
+}
+
+func TestAuthorize(t *testing.T) {
+	c, err := NewClient("api", "http://api:8081", "pair", ClientOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := http.Header{"Authorization": {"Bearer the-callers-own"}}
+	c.Authorize(h)
+	if got := h.Values("Authorization"); len(got) != 1 || got[0] != "Bearer pair" {
+		t.Errorf("Authorization = %q", got)
+	}
+}
+
+func TestForwarder(t *testing.T) {
+	callers := NewCallers(map[string]string{"bridge-gateway": "pod-pair"})
+	type seen struct{ caller, path, query, hop, forwarded, cookie string }
+	got := make(chan seen, 1)
+	callee := httptest.NewServer(callers.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- seen{Caller(r.Context()), r.URL.Path, r.URL.RawQuery, r.Header.Get("X-Hop"), r.Header.Get("X-Forwarded-For"), r.Header.Get("Cookie")}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, "taken")
+	})))
+	defer callee.Close()
+
+	c, err := NewClient("bridge-gateway", "http://bridge-gateway:8081", "pod-pair", ClientOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, _ := url.Parse(callee.URL)
+	fwd := c.Forwarder(ForwardOptions{
+		Target:  func(*http.Request) *url.URL { return target },
+		Rewrite: func(pr *httputil.ProxyRequest) { pr.Out.Header.Set("X-Hop", "1") },
+	})
+	front := httptest.NewServer(fwd)
+	defer front.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, front.URL+"/v1/bridges/b/ask?x=1", strings.NewReader("{}"))
+	req.Header.Set("Authorization", "Bearer the-api-token")
+	req.Header.Set("X-Forwarded-For", "198.51.100.7")
+	req.Header.Set("Cookie", "kept=1")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusAccepted || string(body) != "taken" {
+		t.Fatalf("answer = %d %s", res.StatusCode, body)
+	}
+	s := <-got
+	if s.caller != "bridge-gateway" || s.path != "/v1/bridges/b/ask" || s.query != "x=1" || s.hop != "1" || s.forwarded != "" || s.cookie != "kept=1" {
+		t.Errorf("the callee saw %+v", s)
+	}
+}
+
+func TestForwarderUnreachable(t *testing.T) {
+	c, err := NewClient("bridge-gateway", "http://127.0.0.1:1", "pod-pair", ClientOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fwd := c.Forwarder(ForwardOptions{
+		DialTimeout: 500 * time.Millisecond,
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, "offline")
+		},
+	})
+	w := httptest.NewRecorder()
+	fwd.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/bridges/b", nil))
+	if w.Code != http.StatusConflict || w.Body.String() != "offline" {
+		t.Errorf("answer = %d %s", w.Code, w.Body.String())
 	}
 }
